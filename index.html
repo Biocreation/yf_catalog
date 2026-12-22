@@ -11,7 +11,7 @@
   <link rel="manifest" href="manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="icon.svg" />
   <link rel="apple-touch-icon" href="icon.svg" />
-  <link rel="stylesheet" href="styles.css?v=2.0.0" />
+  <link rel="stylesheet" href="styles.css?v=2.1.0" />
 </head>
 <body>
   <header class="m-topbar">
@@ -99,6 +99,16 @@
         <div id="persist-status-box" class="m-alert info"></div>
 
         <div class="m-card-inner">
+          <h3 id="def-user-title">自分のイニシャル（規定）</h3>
+          <p id="def-user-desc" class="m-sub"></p>
+          <div class="m-row-actions">
+            <input id="inp-default-user" class="m-text-inp" type="text" maxlength="6" list="dl-users" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="AM" />
+            <datalist id="dl-users"></datalist>
+            <button id="btn-save-default-user" class="m-btn-primary" type="button">保存</button>
+          </div>
+        </div>
+
+        <div class="m-card-inner">
           <h3 id="file-bk-title">1. バックアップ (.json) の書き出し・復元</h3>
           <p id="file-bk-desc" class="m-sub">通常はアプリ内の規定ストレージ (IndexedDB) から自動読込されます。機種変更時などの控えとして .json に書き出せます。</p>
           <div class="m-row-actions">
@@ -126,6 +136,6 @@
 
   <div id="toast-box" class="m-toast" hidden></div>
   <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js" crossorigin="anonymous"></script>
-  <script type="module" src="app.js?v=2.0.0"></script>
+  <script type="module" src="app.js?v=2.1.0"></script>
 </body>
 </html>

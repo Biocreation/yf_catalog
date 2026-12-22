@@ -13,6 +13,16 @@ const JSQR_FALLBACK_URLS = [
   "https://unpkg.com/jsqr@1.4.0/dist/jsQR.js",
 ];
 
+// Default initial chosen in the app (Storage sheet). Used as fallback owner for payloads without `u`.
+let DEFAULT_USER_INITIAL = "";
+function getFallbackUser() {
+  return DEFAULT_USER_INITIAL || "AM";
+}
+
+function normalizeInitial(val) {
+  return String(val || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
+}
+
 function esc(val) {
   return String(val ?? "").replace(/[&<>"']/g, (ch) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -115,7 +125,7 @@ function unpackCatalogPayload(payload) {
   }
 
   const [, uRaw, ts, ids, names, lvs, stsStr, bps, prmsCol, compsCol, spsCol = []] = payload;
-  const u = String(uRaw || "AM").trim().toUpperCase() || "AM";
+  const u = String(uRaw || getFallbackUser()).trim().toUpperCase() || getFallbackUser();
   const items = [];
 
   for (let i = 0; i < ids.length; i++) {
@@ -260,6 +270,8 @@ class YeastFactoryMobileApp {
       notes: {},    // { "AM::pAM001": "Box 2 - A5" }
       chunks: {},   // { sid: { total: 2, parts: { 1: "..." } } }
       activeUserTab: "ALL",
+      defaultUser: "", // user-chosen default initial (e.g. "AM")
+      expanded: new Set(), // open card keys "USER::ID" (session only)
       activeLevelFilter: "ALL",
       query: "",
       isPersisted: false,
@@ -308,6 +320,8 @@ class YeastFactoryMobileApp {
     this.state.packages = (await idbGet("packages", {})) || {};
     this.state.notes = (await idbGet("notes", {})) || {};
     this.state.chunks = (await idbGet("chunks", {})) || {};
+    this.state.defaultUser = normalizeInitial(await idbGet("default_user", ""));
+    DEFAULT_USER_INITIAL = this.state.defaultUser;
     this.state.rememberedFileHandle = await idbGet("default_file_handle", null, false);
 
     if (navigator.storage && navigator.storage.persist) {
@@ -320,8 +334,36 @@ class YeastFactoryMobileApp {
     this.bindEvents();
     await this.tryLoadDefaultServerCatalog();
     await this.consumeUrlHashPayload();
+    if (this.state.defaultUser && this.state.packages[this.state.defaultUser]) {
+      this.state.activeUserTab = this.state.defaultUser;
+    }
     this.ensureValidUserTab();
     this.render();
+  }
+
+  /** Users sorted with the default initial first, then alphabetical. */
+  sortedUsers() {
+    const def = this.state.defaultUser;
+    return Object.keys(this.state.packages).sort((a, b) => {
+      if (a === def) return -1;
+      if (b === def) return 1;
+      return a.localeCompare(b);
+    });
+  }
+
+  async setDefaultUser(raw, silent = false) {
+    const u = normalizeInitial(raw);
+    if (!u) {
+      if (!silent) this.toast(this.t("イニシャルは英数字で入力してください (例: AM)", "Enter an alphanumeric initial (e.g. AM)"));
+      return false;
+    }
+    this.state.defaultUser = u;
+    DEFAULT_USER_INITIAL = u;
+    await idbSet("default_user", u);
+    if (this.state.packages[u]) this.state.activeUserTab = u;
+    this.render();
+    if (!silent) this.toast(this.t(`規定イニシャルを ${u} に設定しました`, `Default initial set to ${u}`));
+    return true;
   }
 
   async tryLoadDefaultServerCatalog() {
@@ -336,7 +378,7 @@ class YeastFactoryMobileApp {
         this.state.packages = { ...this.state.packages, ...data.packages };
         await this.saveVault();
       } else if (data && Array.isArray(data.items)) {
-        const u = String(data.u || "AM").trim().toUpperCase() || "AM";
+        const u = String(data.u || getFallbackUser()).trim().toUpperCase() || getFallbackUser();
         this.state.packages[u] = data;
         await this.saveVault();
       }
@@ -346,7 +388,11 @@ class YeastFactoryMobileApp {
   ensureValidUserTab() {
     const users = Object.keys(this.state.packages).sort();
     if (this.state.activeUserTab !== "ALL" && !users.includes(this.state.activeUserTab)) {
-      this.state.activeUserTab = users.length === 1 ? users[0] : "ALL";
+      if (this.state.defaultUser && users.includes(this.state.defaultUser)) {
+        this.state.activeUserTab = this.state.defaultUser;
+      } else {
+        this.state.activeUserTab = users.length === 1 ? users[0] : "ALL";
+      }
     }
   }
 
@@ -481,7 +527,8 @@ class YeastFactoryMobileApp {
     }
 
     if (Array.isArray(obj.items)) {
-      const u = String(obj.u || "AM").trim().toUpperCase() || "AM";
+      const u = String(obj.u || getFallbackUser()).trim().toUpperCase() || getFallbackUser();
+      // Full snapshot per user: this user's tab is replaced entirely; other users' tabs are untouched.
       this.state.packages[u] = {
         yf: 1,
         u,
@@ -490,6 +537,10 @@ class YeastFactoryMobileApp {
       };
       this.state.activeUserTab = u;
       await this.saveVault();
+      if (!this.state.defaultUser) {
+        // First import on this device: adopt its owner as the default initial.
+        await this.setDefaultUser(u, true);
+      }
       this.closeModals();
       this.render();
       this.toast(this.t(`${u} のカタログ (${obj.items.length} 件) を端末に保存しました`, `Saved ${u} catalog (${obj.items.length} items)`));
@@ -835,7 +886,7 @@ class YeastFactoryMobileApp {
   /* UI Rendering                                                            */
   /* ----------------------------------------------------------------------- */
   collectVisibleItems() {
-    const users = Object.keys(this.state.packages).sort();
+    const users = this.sortedUsers();
     const activeTab = this.state.activeUserTab;
     const lvFlt = this.state.activeLevelFilter;
     const q = this.state.query.trim().toLowerCase();
@@ -883,9 +934,10 @@ class YeastFactoryMobileApp {
     if (scanSpan) scanSpan.textContent = ja ? "QR読込" : "Scan QR";
     const searchInp = document.getElementById("inp-search");
     if (searchInp) {
+      const exId = `p${this.state.defaultUser || "AM"}001`;
       searchInp.placeholder = ja
-        ? "ID (pAM001)・遺伝子名・プライマーIDで検索"
-        : "Search by ID (pAM001), gene, or primer ID";
+        ? `ID (${exId})・遺伝子名・プライマーIDで検索`
+        : `Search by ID (${exId}), gene, or primer ID`;
       if (searchInp.value !== this.state.query) searchInp.value = this.state.query;
     }
     const clrBtn = document.getElementById("btn-clear-search");
@@ -939,6 +991,15 @@ class YeastFactoryMobileApp {
       ? "ブックマーク用URLをアドレスバーに反映"
       : "Update URL for bookmarking";
     document.getElementById("tabs-mgr-title").textContent = ja ? "3. 保存済みユーザータブの管理" : "3. Manage saved user tabs";
+    document.getElementById("def-user-title").textContent = ja ? "自分のイニシャル（規定）" : "My initial (default)";
+    document.getElementById("def-user-desc").textContent = ja
+      ? "起動時に開くタブ・先頭に並ぶタブになります。QR にイニシャル情報が無い場合もこのイニシャルとして取り込みます。"
+      : "This tab opens first on launch and is listed first. Also used as owner when a QR has no initial.";
+    document.getElementById("btn-save-default-user").textContent = ja ? "保存" : "Save";
+    const defInp = document.getElementById("inp-default-user");
+    if (defInp && document.activeElement !== defInp) defInp.value = this.state.defaultUser;
+    const dl = document.getElementById("dl-users");
+    if (dl) dl.innerHTML = Object.keys(this.state.packages).sort().map((u) => `<option value="${esc(u)}"></option>`).join("");
 
     const persistBox = document.getElementById("persist-status-box");
     if (persistBox) {
@@ -948,7 +1009,7 @@ class YeastFactoryMobileApp {
     }
 
     // 1. Horizontal User Tabs
-    const users = Object.keys(this.state.packages).sort();
+    const users = this.sortedUsers();
     const totalAll = users.reduce((acc, u) => acc + ((this.state.packages[u]?.items || []).length), 0);
     const tabsBar = document.getElementById("user-tabs-bar");
     if (tabsBar) {
@@ -959,7 +1020,8 @@ class YeastFactoryMobileApp {
         const uTabs = users
           .map((u) => {
             const cnt = (this.state.packages[u]?.items || []).length;
-            return `<button class="m-tab-btn ${this.state.activeUserTab === u ? "active" : ""}" data-utab="${esc(u)}" type="button">${esc(u)} <span class="m-tab-count">${cnt}</span></button>`;
+            const star = u === this.state.defaultUser ? "★ " : "";
+            return `<button class="m-tab-btn ${this.state.activeUserTab === u ? "active" : ""}" data-utab="${esc(u)}" type="button">${star}${esc(u)} <span class="m-tab-count">${cnt}</span></button>`;
           })
           .join("");
         tabsBar.innerHTML = (users.length > 1 ? allTab : "") + uTabs;
@@ -992,9 +1054,13 @@ class YeastFactoryMobileApp {
         ? users
             .map((u) => {
               const pkg = this.state.packages[u];
+              const isDef = u === this.state.defaultUser;
               return `<div class="m-user-manage-row">
-                <div><strong>${esc(u)}</strong> · ${(pkg?.items || []).length} ${ja ? "件" : "items"} <span style="font-size:11.5px;color:var(--text-muted);">(${esc(pkg?.ts || "")})</span></div>
-                <button class="m-btn-danger m-btn-compact btn-del-utab" data-del-user="${esc(u)}" type="button">${ja ? "削除" : "Remove"}</button>
+                <div><strong>${isDef ? "★ " : ""}${esc(u)}</strong> · ${(pkg?.items || []).length} ${ja ? "件" : "items"} <span style="font-size:11.5px;color:var(--text-muted);">(${esc(pkg?.ts || "")})</span></div>
+                <div style="display:flex;gap:6px;">
+                  ${isDef ? "" : `<button class="m-btn-outlined m-btn-compact" data-set-default="${esc(u)}" type="button">${ja ? "規定にする" : "Set default"}</button>`}
+                  <button class="m-btn-danger m-btn-compact btn-del-utab" data-del-user="${esc(u)}" type="button">${ja ? "削除" : "Remove"}</button>
+                </div>
               </div>`;
             })
             .join("")
@@ -1086,24 +1152,31 @@ class YeastFactoryMobileApp {
             : "";
 
         const isFocused = this.state.focusKey && (item.id === this.state.focusKey || item.n === this.state.focusKey);
+        const expKey = `${user}::${item.id || item.n}`;
+        if (isFocused) this.state.expanded.add(expKey);
+        const isOpen = this.state.expanded.has(expKey);
+        const noPrimerHtml = primersHtml
+          ? ""
+          : `<div class="m-sec"><div class="m-sub" style="margin:0;">${ja ? "作成用プライマー情報はありません" : "No creation primers"}</div></div>`;
+        const metaBits = [lvText, item.bp ? `${Number(item.bp).toLocaleString()} bp` : "", user].filter(Boolean);
 
         return `
-          <article class="m-card ${isFocused ? "flash-focus" : ""}" data-card-key="${esc(item.id || item.n)}">
-            <div class="m-card-top">
-              <div class="m-card-title-row">
-                <span class="m-id-badge ${badgeCls}">${esc(idLabel)}</span>
-                <span class="m-gene-name">${esc(item.n)}</span>
-                <span class="m-level-pill">${esc(lvText)}</span>
+          <details class="m-card ${isFocused ? "flash-focus" : ""}" data-card-key="${esc(item.id || item.n)}" data-exp-key="${esc(expKey)}" ${isOpen ? "open" : ""}>
+            <summary class="m-card-summary">
+              <span class="m-id-badge ${badgeCls}">${esc(idLabel)}</span>
+              <span class="m-gene-name">${esc(item.n)}</span>
+              <svg class="m-chevron" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+            </summary>
+            <div class="m-card-body">
+              <div class="m-meta-row">${metaBits.map((m) => `<span class="m-level-pill">${esc(m)}</span>`).join("")}</div>
+              ${primersHtml || noPrimerHtml}
+              ${compsHtml}
+              ${seqHtml}
+              <div class="m-note-row">
+                <input class="m-note-inp" data-note-key="${esc(noteKey)}" value="${esc(memo)}" placeholder="${ja ? "保管メモを追記 (例: Box 2 - A5)" : "Add storage note (e.g., Box 2 - A5)"}" />
               </div>
-              <span class="m-bp-meta">${item.bp ? `${Number(item.bp).toLocaleString()} bp` : esc(user)}</span>
             </div>
-            ${primersHtml}
-            ${compsHtml}
-            ${seqHtml}
-            <div class="m-note-row">
-              <input class="m-note-inp" data-note-key="${esc(noteKey)}" value="${esc(memo)}" placeholder="${ja ? "保管メモを追記 (例: Box 2 - A5)" : "Add storage note (e.g., Box 2 - A5)"}" />
-            </div>
-          </article>
+          </details>
         `;
       })
       .join("");
@@ -1114,6 +1187,34 @@ class YeastFactoryMobileApp {
   /* ----------------------------------------------------------------------- */
   bindEvents() {
     window.addEventListener("hashchange", () => this.consumeUrlHashPayload());
+
+    // Remember open/closed state of collapsible cards across re-renders (toggle doesn't bubble → capture)
+    document.addEventListener(
+      "toggle",
+      (e) => {
+        const d = e.target;
+        if (!(d instanceof HTMLDetailsElement)) return;
+        const k = d.getAttribute("data-exp-key");
+        if (!k) return;
+        if (d.open) this.state.expanded.add(k);
+        else this.state.expanded.delete(k);
+      },
+      true
+    );
+
+    const saveDefaultUser = () => {
+      const inp = document.getElementById("inp-default-user");
+      if (!inp) return;
+      inp.blur();
+      this.setDefaultUser(inp.value);
+    };
+    document.getElementById("btn-save-default-user")?.addEventListener("click", saveDefaultUser);
+    document.getElementById("inp-default-user")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        saveDefaultUser();
+      }
+    });
 
     document.getElementById("btn-lang")?.addEventListener("click", async () => {
       this.state.lang = this.state.lang === "JA" ? "EN" : "JA";
@@ -1207,6 +1308,12 @@ class YeastFactoryMobileApp {
         this.state.focusKey = target;
         this.render();
         window.scrollTo({ top: 0, behavior: "smooth" });
+        return;
+      }
+
+      const setDefBtn = e.target.closest("[data-set-default]");
+      if (setDefBtn) {
+        await this.setDefaultUser(setDefBtn.getAttribute("data-set-default"));
         return;
       }
 
