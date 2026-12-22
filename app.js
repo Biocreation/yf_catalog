@@ -1,13 +1,17 @@
 /**
- * YeastFactory Mobile Catalog PWA (Zero-Data Public Client)
- * - Stores user catalog packages locally in IndexedDB (+ localStorage mirror)
- * - Requests durable OS storage via navigator.storage.persist()
- * - Supports OS File App (.json) backup/restore & Data-Embedded Bookmark URLs (#bk=...)
- * - Strictly sequence-free: displays Plasmid IDs, Gene Names, Primer IDs/Tm, Components, and Local Notes
+ * YeastFactory Mobile Catalog PWA (Zero-Data Public Client v2)
+ * - Default primary data source: IndexedDB Vault (+ localStorage mirror) — auto-loads on open with zero file selection
+ * - Optional server default file: auto-fetches ./catalog.json when present (e.g. local preview or bundled catalog)
+ * - Universal QR Decoder: Hardware BarcodeDetector + pure-JS jsQR fallback (works on iPhone Safari, Android, Desktop)
+ * - Supports high-density v2 columnar QR format (1-QR sync for ~85-130 plasmids) & legacy v1 format
  */
 
 const DB_NAME = "yf_mobile_vault_v1";
 const DB_VERSION = 1;
+const JSQR_FALLBACK_URLS = [
+  "https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js",
+  "https://unpkg.com/jsqr@1.4.0/dist/jsQR.js",
+];
 
 function esc(val) {
   return String(val ?? "").replace(/[&<>"']/g, (ch) => ({
@@ -32,7 +36,7 @@ function openVaultDb() {
   });
 }
 
-async function idbGet(key, fallback = null) {
+async function idbGet(key, fallback = null, mirrorLocalStorage = true) {
   try {
     const db = await openVaultDb();
     return await new Promise((resolve) => {
@@ -42,6 +46,7 @@ async function idbGet(key, fallback = null) {
       req.onerror = () => resolve(fallback);
     });
   } catch {
+    if (!mirrorLocalStorage) return fallback;
     try {
       const raw = localStorage.getItem(`yf_${key}`);
       return raw ? JSON.parse(raw) : fallback;
@@ -51,10 +56,12 @@ async function idbGet(key, fallback = null) {
   }
 }
 
-async function idbSet(key, value) {
-  try {
-    localStorage.setItem(`yf_${key}`, JSON.stringify(value));
-  } catch {}
+async function idbSet(key, value, mirrorLocalStorage = true) {
+  if (mirrorLocalStorage) {
+    try {
+      localStorage.setItem(`yf_${key}`, JSON.stringify(value));
+    } catch {}
+  }
   try {
     const db = await openVaultDb();
     await new Promise((resolve, reject) => {
@@ -67,8 +74,147 @@ async function idbSet(key, value) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Base64url + Raw DEFLATE Compression / Decompression                       */
+/* Ensure Pure-JS QR Decoder (jsQR) is Loaded                                */
 /* ------------------------------------------------------------------------- */
+let _jsQrLoadingPromise = null;
+async function ensureJsQrLoaded() {
+  if (typeof window.jsQR === "function") return window.jsQR;
+  if (_jsQrLoadingPromise) return _jsQrLoadingPromise;
+
+  _jsQrLoadingPromise = (async () => {
+    for (const url of JSQR_FALLBACK_URLS) {
+      try {
+        await new Promise((resolve, reject) => {
+          const s = document.createElement("script");
+          s.src = url;
+          s.crossOrigin = "anonymous";
+          s.onload = () => resolve();
+          s.onerror = () => reject(new Error(`Failed to load ${url}`));
+          document.head.appendChild(s);
+        });
+        if (typeof window.jsQR === "function") return window.jsQR;
+      } catch {}
+    }
+    return null;
+  })();
+
+  const fn = await _jsQrLoadingPromise;
+  if (!fn) _jsQrLoadingPromise = null;
+  return fn;
+}
+
+/* ------------------------------------------------------------------------- */
+/* v2 Columnar Unpacker + Base64url Raw DEFLATE Compression                  */
+/* ------------------------------------------------------------------------- */
+function unpackCatalogPayload(payload) {
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    return payload;
+  }
+  if (!Array.isArray(payload) || payload.length < 10 || payload[0] !== 2) {
+    throw new Error("Unsupported catalog payload version");
+  }
+
+  const [, uRaw, ts, ids, names, lvs, stsStr, bps, prmsCol, compsCol, spsCol = []] = payload;
+  const u = String(uRaw || "AM").trim().toUpperCase() || "AM";
+  const items = [];
+
+  for (let i = 0; i < ids.length; i++) {
+    const rawId = ids[i];
+    let rid = "";
+    if (typeof rawId === "number") {
+      rid = rawId === 0 ? "" : `p${u}${String(rawId).padStart(3, "0")}`;
+    } else {
+      rid = String(rawId || "");
+    }
+
+    const lvRaw = String(lvs[i] ?? "L0");
+    const colonIdx = lvRaw.indexOf(":");
+    const lv = colonIdx >= 0 ? lvRaw.slice(0, colonIdx) : lvRaw;
+    const sb = colonIdx >= 0 ? lvRaw.slice(colonIdx + 1) : "";
+    const st = (stsStr && stsStr[i]) ? stsStr[i] : (rid ? "V" : "D");
+
+    const item = { id: rid, n: String(names[i] ?? ""), lv, st };
+    if (sb) item.sb = sb;
+    if (Array.isArray(bps) && bps[i]) item.bp = Number(bps[i]);
+
+    const pStr = String(prmsCol[i] ?? "");
+    if (pStr) {
+      const pList = [];
+      if (pStr.startsWith("~")) {
+        const cPos = pStr.indexOf(":");
+        let head = cPos >= 0 ? pStr.slice(1, cPos) : pStr.slice(1);
+        const tmPart = cPos >= 0 ? pStr.slice(cPos + 1) : "";
+        const hasFrag = head.endsWith("F");
+        if (hasFrag) head = head.slice(0, -1);
+        const [sStr, eStr] = head.split("-");
+        const sNum = Number(sStr);
+        const eNum = Number(eStr);
+        const tmVals = tmPart ? tmPart.split(",") : [];
+        if (Number.isFinite(sNum) && Number.isFinite(eNum) && eNum >= sNum) {
+          for (let num = sNum, k = 0; num <= eNum; num++, k++) {
+            const pObj = {
+              id: `m${u}${String(num).padStart(4, "0")}`,
+              d: k % 2 === 0 ? "Fwd" : "Rev",
+            };
+            if (tmVals[k] !== undefined && tmVals[k] !== "") {
+              const tv = Number(tmVals[k]);
+              if (Number.isFinite(tv)) pObj.tm = tv;
+            }
+            if (hasFrag) pObj.r = `Frag ${Math.floor(k / 2) + 1}`;
+            pList.push(pObj);
+          }
+        }
+      } else {
+        for (const tok of pStr.split(";")) {
+          if (!tok) continue;
+          const parts = tok.split("|");
+          const spid = parts[0] || "";
+          const pid = /^#\d+$/.test(spid)
+            ? `m${u}${String(Number(spid.slice(1))).padStart(4, "0")}`
+            : spid;
+          const dRaw = parts[1] || "F";
+          const dVal = dRaw === "R" ? "Rev" : (dRaw === "F" ? "Fwd" : dRaw);
+          const pObj = { id: pid, d: dVal };
+          if (parts[2] !== undefined && parts[2] !== "") {
+            const tv = Number(parts[2]);
+            if (Number.isFinite(tv)) pObj.tm = tv;
+          }
+          if (parts[3]) {
+            pObj.r = parts[3].replace(/^\^/, "Frag ");
+          }
+          pList.push(pObj);
+        }
+      }
+      if (pList.length > 0) item.p = pList;
+    }
+
+    const cStr = String(compsCol[i] ?? "");
+    if (cStr) {
+      item.c = cStr.split("+").filter(Boolean);
+    }
+
+    const spStr = String(Array.isArray(spsCol) ? (spsCol[i] ?? "") : "");
+    if (spStr) {
+      const spList = [];
+      for (const tok of spStr.split(";")) {
+        if (!tok) continue;
+        const sparts = tok.split("|");
+        const sObj = { id: sparts[0] || "", n: sparts[1] || "" };
+        if (sparts[2] !== undefined && sparts[2] !== "") {
+          const tv = Number(sparts[2]);
+          if (Number.isFinite(tv)) sObj.tm = tv;
+        }
+        spList.push(sObj);
+      }
+      if (spList.length > 0) item.sp = spList;
+    }
+
+    items.push(item);
+  }
+
+  return { yf: 1, u, ts: String(ts || ""), items };
+}
+
 function b64urlToBytes(b64url) {
   const b64 = String(b64url || "").replace(/-/g, "+").replace(/_/g, "/");
   const pad = "=".repeat((4 - (b64.length % 4)) % 4);
@@ -92,7 +238,7 @@ async function inflateB64UrlToJson(b64url) {
   const ds = new DecompressionStream("deflate-raw");
   const stream = new Blob([compressed]).stream().pipeThrough(ds);
   const text = await new Response(stream).text();
-  return JSON.parse(text);
+  return unpackCatalogPayload(JSON.parse(text));
 }
 
 async function deflateJsonToB64Url(obj) {
@@ -120,7 +266,10 @@ class YeastFactoryMobileApp {
       cameraStream: null,
       scanLoopActive: false,
       focusKey: "",
+      rememberedFileHandle: null,
     };
+    this._scanCanvas = null;
+    this._scanCtx = null;
   }
 
   t(ja, en) {
@@ -135,7 +284,19 @@ class YeastFactoryMobileApp {
     clearTimeout(this._toastTimer);
     this._toastTimer = setTimeout(() => {
       el.hidden = true;
-    }, 3200);
+    }, 3600);
+  }
+
+  setCameraStatus(msg, show = true) {
+    const box = document.getElementById("camera-status-box");
+    if (!box) return;
+    if (!show || !msg) {
+      box.hidden = true;
+      box.textContent = "";
+      return;
+    }
+    box.hidden = false;
+    box.textContent = msg;
   }
 
   async init() {
@@ -147,6 +308,7 @@ class YeastFactoryMobileApp {
     this.state.packages = (await idbGet("packages", {})) || {};
     this.state.notes = (await idbGet("notes", {})) || {};
     this.state.chunks = (await idbGet("chunks", {})) || {};
+    this.state.rememberedFileHandle = await idbGet("default_file_handle", null, false);
 
     if (navigator.storage && navigator.storage.persist) {
       try {
@@ -156,9 +318,29 @@ class YeastFactoryMobileApp {
     }
 
     this.bindEvents();
+    await this.tryLoadDefaultServerCatalog();
     await this.consumeUrlHashPayload();
     this.ensureValidUserTab();
     this.render();
+  }
+
+  async tryLoadDefaultServerCatalog() {
+    // Automatically check default ./catalog.json if placed alongside the web app (or served by local preview)
+    try {
+      const res = await fetch("./catalog.json", { cache: "no-cache" });
+      if (!res.ok) return;
+      const contentType = res.headers.get("content-type") || "";
+      if (!contentType.includes("json") && !res.url.endsWith(".json")) return;
+      const data = unpackCatalogPayload(await res.json());
+      if (data && data.packages && typeof data.packages === "object") {
+        this.state.packages = { ...this.state.packages, ...data.packages };
+        await this.saveVault();
+      } else if (data && Array.isArray(data.items)) {
+        const u = String(data.u || "AM").trim().toUpperCase() || "AM";
+        this.state.packages[u] = data;
+        await this.saveVault();
+      }
+    } catch {}
   }
 
   ensureValidUserTab() {
@@ -185,19 +367,16 @@ class YeastFactoryMobileApp {
     const txt = String(rawText || "").trim();
     if (!txt) return null;
 
-    // 1. URL hash format: https://.../#yf=1/2/sid/chunk  OR  #yf=1/2/sid/chunk
     const mUrl = txt.match(/#yf=(\d+)\/(\d+)\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)/);
     if (mUrl) {
       return { idx: Number(mUrl[1]), total: Number(mUrl[2]), sid: mUrl[3], chunk: mUrl[4] };
     }
 
-    // 2. Direct compact format: YF1:1/2:sid:chunk
     const mDirect = txt.match(/^YF1:(\d+)\/(\d+):([A-Za-z0-9_-]+):([A-Za-z0-9_-]+)$/);
     if (mDirect) {
       return { idx: Number(mDirect[1]), total: Number(mDirect[2]), sid: mDirect[3], chunk: mDirect[4] };
     }
 
-    // 3. Bookmark full vault format: #bk=...
     const mBk = txt.match(/#bk=([A-Za-z0-9_-]+)/);
     if (mBk) {
       return { bookmarkB64: mBk[1] };
@@ -233,10 +412,9 @@ class YeastFactoryMobileApp {
 
   async ingestRawFrame(rawText) {
     const trimmed = String(rawText || "").trim();
-    // Direct JSON paste fallback
-    if (trimmed.startsWith("{")) {
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
       try {
-        const obj = JSON.parse(trimmed);
+        const obj = unpackCatalogPayload(JSON.parse(trimmed));
         return await this.applyImportedObject(obj);
       } catch {}
     }
@@ -259,15 +437,15 @@ class YeastFactoryMobileApp {
     this.state.chunks[sid].parts[idx] = chunk;
     await idbSet("chunks", this.state.chunks);
 
-    const haveCount = Object.keys(this.state.chunks[sid].parts).length;
-    this.updateScanProgressUi(haveCount, total);
+    const haveIndices = Object.keys(this.state.chunks[sid].parts).map(Number).sort((a, b) => a - b);
+    const haveCount = haveIndices.length;
+    this.updateScanProgressUi(haveCount, total, haveIndices);
 
     if (haveCount < total) {
-      this.toast(this.t(`QR ${haveCount}/${total} 枚目を読み取りました。次のQRをかざしてください`, `Scanned QR ${haveCount}/${total}. Show the next QR.`));
+      this.toast(this.t(`QR ${haveCount}/${total} 枚目を読み取りました。残りのQRを映してください`, `Scanned QR ${haveCount}/${total}. Show remaining QR.`));
       return false;
     }
 
-    // Reassemble all chunks 1..total
     let fullB64 = "";
     for (let i = 1; i <= total; i++) {
       fullB64 += this.state.chunks[sid].parts[i] || "";
@@ -284,10 +462,13 @@ class YeastFactoryMobileApp {
     }
   }
 
-  async applyImportedObject(obj) {
+  async applyImportedObject(rawObj) {
+    let obj = rawObj;
+    if (Array.isArray(rawObj)) {
+      obj = unpackCatalogPayload(rawObj);
+    }
     if (!obj || typeof obj !== "object") return false;
 
-    // Full multi-user backup file ({ yf_backup: 1, packages: {...}, notes: {...} })
     if (obj.packages && typeof obj.packages === "object") {
       this.state.packages = { ...this.state.packages, ...obj.packages };
       this.state.notes = { ...(obj.notes || {}), ...this.state.notes };
@@ -295,11 +476,10 @@ class YeastFactoryMobileApp {
       this.ensureValidUserTab();
       this.closeModals();
       this.render();
-      this.toast(this.t("バックアップデータを復元しました", "Restored backup file"));
+      this.toast(this.t("カタログデータを保存しました（次回から自動で開きます）", "Saved catalog data (auto-loads on next visit)"));
       return true;
     }
 
-    // Single user catalog package ({ yf: 1, u: "AM", items: [...] })
     if (Array.isArray(obj.items)) {
       const u = String(obj.u || "AM").trim().toUpperCase() || "AM";
       this.state.packages[u] = {
@@ -311,9 +491,8 @@ class YeastFactoryMobileApp {
       this.state.activeUserTab = u;
       await this.saveVault();
       this.closeModals();
-      document.getElementById("backup-nudge")?.removeAttribute("hidden");
       this.render();
-      this.toast(this.t(`${u} のカタログを更新しました (${obj.items.length} 件)`, `Synced ${u} catalog (${obj.items.length} items)`));
+      this.toast(this.t(`${u} のカタログ (${obj.items.length} 件) を端末に保存しました`, `Saved ${u} catalog (${obj.items.length} items)`));
       return true;
     }
 
@@ -321,7 +500,7 @@ class YeastFactoryMobileApp {
     return false;
   }
 
-  updateScanProgressUi(have, total) {
+  updateScanProgressUi(have, total, haveIndices = []) {
     const box = document.getElementById("scan-progress-box");
     if (!box) return;
     if (total <= 1 || have >= total) {
@@ -329,64 +508,208 @@ class YeastFactoryMobileApp {
       return;
     }
     box.hidden = false;
+    const marks = Array.from({ length: total }, (_, k) =>
+      haveIndices.includes(k + 1) ? `[#${k + 1} OK]` : `[#${k + 1} 未]`
+    ).join(" ");
     box.textContent = this.t(
-      `分割QR 読み取り中: ${have} / ${total} 枚完了（続けて残りのQRを映してください）`,
-      `Multi-QR progress: ${have} / ${total} scanned (point at remaining QR codes)`
+      `分割QR 読み取り中 (${have}/${total}): ${marks}`,
+      `Multi-QR progress (${have}/${total}): ${marks}`
     );
   }
 
   /* ----------------------------------------------------------------------- */
-  /* Camera QR Scanner (BarcodeDetector)                                     */
+  /* Universal QR Scanner (BarcodeDetector + Pure-JS jsQR + Image Decode)    */
   /* ----------------------------------------------------------------------- */
+  async getNativeQrDetector() {
+    if (!("BarcodeDetector" in window)) return null;
+    try {
+      if (typeof window.BarcodeDetector.getSupportedFormats === "function") {
+        const fmts = await window.BarcodeDetector.getSupportedFormats();
+        if (!fmts.includes("qr_code")) return null;
+      }
+      return new window.BarcodeDetector({ formats: ["qr_code"] });
+    } catch {
+      return null;
+    }
+  }
+
+  getScanCanvas(w, h) {
+    if (!this._scanCanvas) {
+      this._scanCanvas = document.createElement("canvas");
+      this._scanCtx = this._scanCanvas.getContext("2d", { willReadFrequently: true });
+    }
+    if (this._scanCanvas.width !== w || this._scanCanvas.height !== h) {
+      this._scanCanvas.width = w;
+      this._scanCanvas.height = h;
+    }
+    return { canvas: this._scanCanvas, ctx: this._scanCtx };
+  }
+
   async startCameraScan() {
-    if (!("BarcodeDetector" in window)) {
-      this.toast(
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      this.setCameraStatus(
         this.t(
-          "このブラウザはアプリ内QR検出に非対応です。スマホの標準カメラでQRを読むか、.jsonファイルを選択してください。",
-          "Use your phone's native Camera app on the QR code, or import the .json file."
+          "この環境ではライブカメラAPIが制限されています。下の「写真・カメラ画像からQRを読み取る」をお使いください。",
+          "Live camera API is restricted here. Use 'Scan QR from photo / camera image' below."
         )
       );
       return;
     }
+
+    this.setCameraStatus(this.t("カメラとQRデコーダーを準備しています...", "Starting camera & QR decoder..."));
+    const nativeDetector = await this.getNativeQrDetector();
+    const jsQrFn = await ensureJsQrLoaded();
+
+    if (!nativeDetector && !jsQrFn) {
+      this.setCameraStatus(
+        this.t(
+          "QRデコーダーの読み込みに失敗しました。通信状況を確認してページを再読み込みしてください。",
+          "Could not load QR decoder. Check network connection and reload."
+        )
+      );
+      return;
+    }
+
     try {
       this.stopCameraScan();
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "environment" } },
-        audio: false,
-      });
+      let stream = null;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: "environment" },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+          audio: false,
+        });
+      } catch {
+        // Fallback for webcams or strict iOS/desktop constraints
+        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      }
+
       this.state.cameraStream = stream;
       const video = document.getElementById("qr-video");
       const box = document.getElementById("camera-box");
       if (video && box) {
         box.hidden = false;
+        video.setAttribute("playsinline", "true");
+        video.setAttribute("autoplay", "true");
+        video.muted = true;
         video.srcObject = stream;
         await video.play();
       }
-      const detector = new window.BarcodeDetector({ formats: ["qr_code"] });
+
+      this.setCameraStatus(
+        this.t(
+          "PC画面のQRコードを枠内に映してください（自動認識します）",
+          "Point your camera at the QR code on your PC screen"
+        )
+      );
+
       this.state.scanLoopActive = true;
       let lastSeen = "";
+      let frameToggle = 0;
 
       const tick = async () => {
         if (!this.state.scanLoopActive || !video) return;
+        let foundText = "";
+
         try {
-          if (video.readyState >= 2) {
-            const codes = await detector.detect(video);
-            for (const c of codes) {
-              if (c.rawValue && c.rawValue !== lastSeen) {
-                lastSeen = c.rawValue;
-                const finished = await this.ingestRawFrame(c.rawValue);
-                if (finished) return;
+          if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+            if (nativeDetector) {
+              try {
+                const codes = await nativeDetector.detect(video);
+                if (codes && codes.length > 0 && codes[0].rawValue) {
+                  foundText = codes[0].rawValue;
+                }
+              } catch {}
+            }
+
+            if (!foundText && jsQrFn) {
+              frameToggle = (frameToggle + 1) % 2;
+              const maxDim = frameToggle === 0 ? 760 : 1120;
+              const vw = video.videoWidth;
+              const vh = video.videoHeight;
+              const scale = Math.min(1, maxDim / Math.max(vw, vh));
+              const cw = Math.max(120, Math.round(vw * scale));
+              const ch = Math.max(120, Math.round(vh * scale));
+              const { ctx } = this.getScanCanvas(cw, ch);
+              ctx.drawImage(video, 0, 0, cw, ch);
+              const imgData = ctx.getImageData(0, 0, cw, ch);
+              const code = jsQrFn(imgData.data, cw, ch, { inversionAttempts: "dontInvert" });
+              if (code && code.data) {
+                foundText = code.data;
               }
+            }
+
+            if (foundText && foundText !== lastSeen) {
+              lastSeen = foundText;
+              const finished = await this.ingestRawFrame(foundText);
+              if (finished) return;
             }
           }
         } catch {}
+
         if (this.state.scanLoopActive) {
-          requestAnimationFrame(tick);
+          setTimeout(() => requestAnimationFrame(tick), 65);
         }
       };
+
       requestAnimationFrame(tick);
     } catch (err) {
-      this.toast(this.t(`カメラを起動できません: ${err.message}`, `Camera error: ${err.message}`));
+      this.setCameraStatus(
+        this.t(
+          `カメラを起動できませんでした (${err.name || err.message})。ブラウザのカメラ権限を許可するか、下の「写真・カメラ画像からQRを読み取る」をお使いください。`,
+          `Could not open camera (${err.name || err.message}). Allow camera permission or use 'Scan QR from photo' below.`
+        )
+      );
+    }
+  }
+
+  async decodeQrFromImageFile(file) {
+    if (!file) return;
+    this.setCameraStatus(this.t("画像からQRコードを解析しています...", "Decoding QR code from image..."));
+    const nativeDetector = await this.getNativeQrDetector();
+    const jsQrFn = await ensureJsQrLoaded();
+
+    try {
+      const bitmap = await createImageBitmap(file);
+      if (nativeDetector) {
+        try {
+          const codes = await nativeDetector.detect(bitmap);
+          if (codes && codes.length > 0 && codes[0].rawValue) {
+            this.setCameraStatus("", false);
+            await this.ingestRawFrame(codes[0].rawValue);
+            return;
+          }
+        } catch {}
+      }
+
+      if (jsQrFn) {
+        for (const maxDim of [1400, 900, 1800]) {
+          const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
+          const cw = Math.max(64, Math.round(bitmap.width * scale));
+          const ch = Math.max(64, Math.round(bitmap.height * scale));
+          const { ctx } = this.getScanCanvas(cw, ch);
+          ctx.drawImage(bitmap, 0, 0, cw, ch);
+          const imgData = ctx.getImageData(0, 0, cw, ch);
+          const code = jsQrFn(imgData.data, cw, ch, { inversionAttempts: "attemptBoth" });
+          if (code && code.data) {
+            this.setCameraStatus("", false);
+            await this.ingestRawFrame(code.data);
+            return;
+          }
+        }
+      }
+
+      this.setCameraStatus(
+        this.t(
+          "画像内にQRコードが見つかりませんでした。QRコード全体がはっきり写るように撮影してください。",
+          "No QR code detected in the image. Make sure the entire QR code is clearly visible."
+        )
+      );
+    } catch (err) {
+      this.setCameraStatus(this.t(`画像解析エラー: ${err.message}`, `Image decode error: ${err.message}`));
     }
   }
 
@@ -402,13 +725,54 @@ class YeastFactoryMobileApp {
 
   closeModals() {
     this.stopCameraScan();
+    this.setCameraStatus("", false);
     document.getElementById("modal-scan")?.setAttribute("hidden", "");
     document.getElementById("modal-storage")?.setAttribute("hidden", "");
   }
 
   /* ----------------------------------------------------------------------- */
-  /* OS File Backup (.json) & Bookmark URL Persistence                       */
+  /* Remembered Default File Handle & Backup (.json)                         */
   /* ----------------------------------------------------------------------- */
+  async pickAndRememberJsonFile() {
+    if (window.showOpenFilePicker) {
+      try {
+        const [handle] = await window.showOpenFilePicker({
+          types: [{ description: "YeastFactory Catalog JSON", accept: { "application/json": [".json"] } }],
+          multiple: false,
+        });
+        if (!handle) return;
+        this.state.rememberedFileHandle = handle;
+        await idbSet("default_file_handle", handle, false);
+        const file = await handle.getFile();
+        const txt = await file.text();
+        await this.applyImportedObject(JSON.parse(txt));
+        return;
+      } catch (e) {
+        if (e && e.name === "AbortError") return;
+      }
+    }
+    document.getElementById("inp-import-json")?.click();
+  }
+
+  async reloadFromRememberedFile() {
+    const handle = this.state.rememberedFileHandle;
+    if (!handle) return this.pickAndRememberJsonFile();
+    try {
+      if (handle.queryPermission) {
+        const perm = await handle.queryPermission({ mode: "read" });
+        if (perm !== "granted" && handle.requestPermission) {
+          const req = await handle.requestPermission({ mode: "read" });
+          if (req !== "granted") return;
+        }
+      }
+      const file = await handle.getFile();
+      const txt = await file.text();
+      await this.applyImportedObject(JSON.parse(txt));
+    } catch {
+      this.pickAndRememberJsonFile();
+    }
+  }
+
   async exportFullBackupFile() {
     const payload = {
       yf_backup: 1,
@@ -419,7 +783,6 @@ class YeastFactoryMobileApp {
     const jsonStr = JSON.stringify(payload, null, 2);
     const filename = `YeastFactory_Catalog_Backup.json`;
 
-    // Prefer File System Access API where supported (Android/Desktop Chrome)
     if (window.showSaveFilePicker) {
       try {
         const handle = await window.showSaveFilePicker({
@@ -429,8 +792,9 @@ class YeastFactoryMobileApp {
         const writable = await handle.createWritable();
         await writable.write(jsonStr);
         await writable.close();
-        document.getElementById("backup-nudge")?.setAttribute("hidden", "");
-        this.toast(this.t("端末ファイルに保存しました", "Saved backup file to device"));
+        this.state.rememberedFileHandle = handle;
+        await idbSet("default_file_handle", handle, false);
+        this.toast(this.t("バックアップ (.json) を保存しました", "Saved backup file (.json)"));
         return;
       } catch (e) {
         if (e && e.name === "AbortError") return;
@@ -442,7 +806,6 @@ class YeastFactoryMobileApp {
     a.href = URL.createObjectURL(blob);
     a.download = filename;
     a.click();
-    document.getElementById("backup-nudge")?.setAttribute("hidden", "");
     this.toast(this.t("バックアップ (.json) を保存しました", "Downloaded backup (.json)"));
   }
 
@@ -514,7 +877,6 @@ class YeastFactoryMobileApp {
     const ja = this.state.lang === "JA";
     document.documentElement.lang = ja ? "ja" : "en";
 
-    // Static Chrome Translations
     const btnLang = document.getElementById("btn-lang");
     if (btnLang) btnLang.textContent = ja ? "EN" : "日本語";
     const scanSpan = document.querySelector('[data-i18n="scan"]');
@@ -529,41 +891,50 @@ class YeastFactoryMobileApp {
     const clrBtn = document.getElementById("btn-clear-search");
     if (clrBtn) clrBtn.hidden = !this.state.query;
 
-    document.getElementById("backup-nudge-text").textContent = ja
-      ? "カタログを更新しました。キャッシュ消去対策として端末ファイルにも保存できます。"
-      : "Catalog updated. Save a .json copy to your device Files to protect against cache clearing.";
-    document.getElementById("btn-nudge-save").textContent = ja ? "ファイルに保存" : "Save to Files";
-    document.getElementById("btn-nudge-dismiss").textContent = ja ? "閉じる" : "Dismiss";
-
     document.getElementById("scan-modal-title").textContent = ja ? "カタログの読み込み" : "Import catalog";
     document.getElementById("scan-help-text").textContent = ja
-      ? "PC画面の「スマホ同期 (QR)」を読み取るか、カタログ (.json) ファイルを選択してください。"
-      : "Scan the QR code from YeastFactory on your PC, or select a catalog (.json) file.";
+      ? "一度読み込むとアプリ内の規定データとして自動保存され、次回からは開くだけでそのまま表示されます。"
+      : "Once imported, your catalog is saved automatically as the app's default data for instant offline access.";
     document.getElementById("btn-start-camera").textContent = ja ? "カメラでQRをスキャン" : "Scan QR with camera";
-    document.querySelector("#inp-import-json")?.previousElementSibling &&
-      (document.querySelector("#inp-import-json").previousElementSibling.textContent = ja
-        ? "ファイル (.json) から読み込む"
-        : "Import from file (.json)");
+    const lblScanImg = document.getElementById("lbl-scan-image");
+    if (lblScanImg) {
+      lblScanImg.textContent = ja ? "写真・カメラ画像からQRを読み取る" : "Scan QR from photo / camera image";
+    }
+    const btnPickJson = document.getElementById("btn-pick-json");
+    if (btnPickJson) {
+      btnPickJson.textContent = ja ? "カタログファイル (.json) を選択" : "Select catalog file (.json)";
+    }
+    const btnRem = document.getElementById("btn-reload-remembered");
+    if (btnRem) {
+      btnRem.hidden = !this.state.rememberedFileHandle;
+      if (this.state.rememberedFileHandle) {
+        const fname = this.state.rememberedFileHandle.name || "catalog.json";
+        btnRem.textContent = ja
+          ? `規定ファイル (${fname}) から再読込`
+          : `Reload from default file (${fname})`;
+      }
+    }
+
     document.getElementById("manual-paste-summary").textContent = ja
       ? "QR文字列・URLを直接貼り付ける場合"
       : "Paste QR text or URL manually";
     document.getElementById("btn-apply-paste").textContent = ja ? "テキストから取り込む" : "Import pasted text";
 
-    document.getElementById("storage-modal-title").textContent = ja ? "データ保存・バックアップ" : "Storage & backup";
+    document.getElementById("storage-modal-title").textContent = ja ? "データ管理・バックアップ" : "Data & backup";
     document.getElementById("file-bk-title").textContent = ja
-      ? "1. スマホの「ファイル」アプリへ実ファイル保存（推奨）"
-      : "1. Save real file to device Files app (recommended)";
+      ? "1. バックアップ (.json) の書き出し・復元"
+      : "1. Export or restore backup (.json)";
     document.getElementById("file-bk-desc").textContent = ja
-      ? "全ユーザーのカタログと保管メモを1つの .json ファイルとして端末に保存します。ブラウザのキャッシュを全消去してもこのファイルから即復元できます。"
-      : "Saves all user tabs and freezer notes to a .json file on your phone, completely immune to browser cache clearing.";
-    document.getElementById("btn-export-backup").textContent = ja ? "ファイルに保存 (.json)" : "Save file (.json)";
+      ? "通常はアプリ内の規定ストレージ (IndexedDB) から自動読込されます。機種変更時などの控えとして .json に書き出せます。"
+      : "Your catalog loads automatically from IndexedDB on every visit. Export a .json file anytime as an extra backup.";
+    document.getElementById("btn-export-backup").textContent = ja ? "ファイルに書き出す (.json)" : "Export file (.json)";
     document.getElementById("lbl-restore-file").textContent = ja ? "ファイルから復元" : "Restore from file";
     document.getElementById("bm-bk-title").textContent = ja
       ? "2. ブックマークURLにデータを埋め込む"
       : "2. Embed data in bookmark URL";
     document.getElementById("bm-bk-desc").textContent = ja
-      ? "現在のデータをURL末尾 (#bk=...) に反映します。その状態でブックマーク登録するとキャッシュ消去の影響を受けません。"
-      : "Writes your current catalog into the URL hash (#bk=...) so you can bookmark it as a cache-proof snapshot.";
+      ? "現在のデータをURL末尾 (#bk=...) に反映してブックマーク保存することもできます。"
+      : "Writes your current catalog into the URL hash (#bk=...) so you can bookmark it.";
     document.getElementById("btn-make-bookmark-url").textContent = ja
       ? "ブックマーク用URLをアドレスバーに反映"
       : "Update URL for bookmarking";
@@ -572,8 +943,8 @@ class YeastFactoryMobileApp {
     const persistBox = document.getElementById("persist-status-box");
     if (persistBox) {
       persistBox.textContent = this.state.isPersisted
-        ? (ja ? "ブラウザ永続ストレージ (IndexedDB Persist): 有効" : "Browser persistent storage: Active")
-        : (ja ? "ブラウザ保存: 標準モード（ホーム画面に追加＋下の「ファイルに保存」の併用を推奨）" : "Browser storage: Standard (Add to Home Screen + Save file below recommended)");
+        ? (ja ? "規定ストレージ (IndexedDB 永続保存): 有効 — 次回アクセス時も自動で開きます" : "Default storage (IndexedDB Persist): Active — loads automatically on open")
+        : (ja ? "規定ストレージ (ブラウザ内自動保存): 有効 — ホーム画面に追加するとより強固に保持されます" : "Default storage (IndexedDB): Active — Add to Home Screen for durable persistence");
     }
 
     // 1. Horizontal User Tabs
@@ -638,7 +1009,7 @@ class YeastFactoryMobileApp {
       main.innerHTML = `
         <div class="m-empty">
           <h3>${ja ? "カタログデータがまだありません" : "No catalog data yet"}</h3>
-          <p>${ja ? "PCの YeastFactory 右上「スマホ同期」で表示される QR コードを読み込むと、この端末内に保存されてオフラインでいつでも参照できます。" : "Scan the Mobile QR code from YeastFactory on your PC to save your plasmid & primer catalog offline on this phone."}</p>
+          <p>${ja ? "PCの YeastFactory 右上「スマホ同期」の QR コードを 1 回読み込むだけで、このアプリ内の規定データとして保存され次回から自動で開きます。" : "Scan the Mobile QR code from YeastFactory on your PC once — it stays saved in this app automatically."}</p>
           <button id="btn-empty-scan" class="m-btn-primary" type="button">${ja ? "QRコード / ファイルを読み込む" : "Scan QR or import file"}</button>
         </div>
       `;
@@ -751,6 +1122,7 @@ class YeastFactoryMobileApp {
     });
 
     document.getElementById("btn-scan-open")?.addEventListener("click", () => {
+      this.render();
       document.getElementById("modal-scan")?.removeAttribute("hidden");
     });
     document.getElementById("btn-scan-close")?.addEventListener("click", () => this.closeModals());
@@ -762,6 +1134,13 @@ class YeastFactoryMobileApp {
     document.getElementById("btn-storage-close")?.addEventListener("click", () => this.closeModals());
 
     document.getElementById("btn-start-camera")?.addEventListener("click", () => this.startCameraScan());
+    document.getElementById("inp-qr-image")?.addEventListener("change", (e) => {
+      this.decodeQrFromImageFile(e.target.files?.[0]);
+      e.target.value = "";
+    });
+
+    document.getElementById("btn-pick-json")?.addEventListener("click", () => this.pickAndRememberJsonFile());
+    document.getElementById("btn-reload-remembered")?.addEventListener("click", () => this.reloadFromRememberedFile());
 
     const handleJsonFileInput = async (file) => {
       if (!file) return;
@@ -789,13 +1168,8 @@ class YeastFactoryMobileApp {
     });
 
     document.getElementById("btn-export-backup")?.addEventListener("click", () => this.exportFullBackupFile());
-    document.getElementById("btn-nudge-save")?.addEventListener("click", () => this.exportFullBackupFile());
-    document.getElementById("btn-nudge-dismiss")?.addEventListener("click", () => {
-      document.getElementById("backup-nudge")?.setAttribute("hidden", "");
-    });
     document.getElementById("btn-make-bookmark-url")?.addEventListener("click", () => this.updateBookmarkUrl());
 
-    // Search input
     const sInp = document.getElementById("inp-search");
     sInp?.addEventListener("input", () => {
       this.state.query = sInp.value;
@@ -809,7 +1183,6 @@ class YeastFactoryMobileApp {
       sInp?.focus();
     });
 
-    // Delegated clicks for tabs, chips, component jumps, and tab deletion
     document.addEventListener("click", async (e) => {
       const utab = e.target.closest("[data-utab]");
       if (utab) {
@@ -853,7 +1226,6 @@ class YeastFactoryMobileApp {
       }
     });
 
-    // Save local storage notes on change/blur
     document.addEventListener("change", async (e) => {
       const noteInp = e.target.closest("[data-note-key]");
       if (!noteInp) return;

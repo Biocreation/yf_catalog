@@ -11,7 +11,7 @@
   <link rel="manifest" href="manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="icon.svg" />
   <link rel="apple-touch-icon" href="icon.svg" />
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="styles.css?v=2.0.0" />
 </head>
 <body>
   <header class="m-topbar">
@@ -49,15 +49,6 @@
     <div id="level-chips-bar" class="m-chips-row"></div>
   </section>
 
-  <!-- Post-Import Backup Prompt Banner -->
-  <div id="backup-nudge" class="m-nudge" hidden>
-    <span id="backup-nudge-text">カタログを更新しました。キャッシュ消去対策として端末ファイルにも保存できます。</span>
-    <div class="m-nudge-actions">
-      <button id="btn-nudge-save" class="m-btn-tonal m-btn-compact" type="button">ファイルに保存</button>
-      <button id="btn-nudge-dismiss" class="m-btn-text m-btn-compact" type="button">閉じる</button>
-    </div>
-  </div>
-
   <!-- Main Catalog Cards List -->
   <main id="catalog-list" class="m-main"></main>
 
@@ -69,19 +60,23 @@
         <button id="btn-scan-close" class="m-close-btn" type="button">×</button>
       </div>
       <div class="m-sheet-body">
-        <p id="scan-help-text" class="m-sub">PC画面の「スマホ同期 (QR)」を読み取るか、カタログ (.json) ファイルを選択してください。</p>
+        <p id="scan-help-text" class="m-sub">一度読み込むとアプリ内の規定データとして自動保存され、次回からは開くだけでそのまま表示されます。</p>
         <div id="scan-progress-box" class="m-alert info" hidden></div>
+        <div id="camera-status-box" class="m-alert info" hidden></div>
 
         <div id="camera-box" class="m-camera-stage" hidden>
-          <video id="qr-video" playsinline muted></video>
+          <video id="qr-video" playsinline autoplay muted></video>
         </div>
 
         <div class="m-stack-actions">
           <button id="btn-start-camera" class="m-btn-primary m-btn-full" type="button">カメラでQRをスキャン</button>
           <label class="m-btn-tonal m-btn-full m-file-label">
-            <span>ファイル (.json) から読み込む</span>
-            <input id="inp-import-json" type="file" accept=".json,application/json" hidden />
+            <span id="lbl-scan-image">写真・カメラ画像からQRを読み取る</span>
+            <input id="inp-qr-image" type="file" accept="image/*" hidden />
           </label>
+          <button id="btn-reload-remembered" class="m-btn-outlined m-btn-full" type="button" hidden>前回の規定ファイル (.json) から再読込</button>
+          <button id="btn-pick-json" class="m-btn-outlined m-btn-full" type="button">カタログファイル (.json) を選択</button>
+          <input id="inp-import-json" type="file" accept=".json,application/json" hidden />
         </div>
 
         <details class="m-manual-box">
@@ -97,17 +92,17 @@
   <div id="modal-storage" class="m-backdrop" hidden>
     <div class="m-sheet">
       <div class="m-sheet-head">
-        <h2 id="storage-modal-title">データ保存・バックアップ</h2>
+        <h2 id="storage-modal-title">データ管理・バックアップ</h2>
         <button id="btn-storage-close" class="m-close-btn" type="button">×</button>
       </div>
       <div class="m-sheet-body">
         <div id="persist-status-box" class="m-alert info"></div>
 
         <div class="m-card-inner">
-          <h3 id="file-bk-title">1. スマホの「ファイル」アプリへ実ファイル保存（推奨）</h3>
-          <p id="file-bk-desc" class="m-sub">全ユーザーのカタログと保管メモを1つの .json ファイルとして端末に保存します。ブラウザのキャッシュを全消去してもこのファイルから即復元できます。</p>
+          <h3 id="file-bk-title">1. バックアップ (.json) の書き出し・復元</h3>
+          <p id="file-bk-desc" class="m-sub">通常はアプリ内の規定ストレージ (IndexedDB) から自動読込されます。機種変更時などの控えとして .json に書き出せます。</p>
           <div class="m-row-actions">
-            <button id="btn-export-backup" class="m-btn-primary" type="button">ファイルに保存 (.json)</button>
+            <button id="btn-export-backup" class="m-btn-primary" type="button">ファイルに書き出す (.json)</button>
             <label class="m-btn-outlined m-file-label">
               <span id="lbl-restore-file">ファイルから復元</span>
               <input id="inp-restore-json" type="file" accept=".json,application/json" hidden />
@@ -117,7 +112,7 @@
 
         <div class="m-card-inner">
           <h3 id="bm-bk-title">2. ブックマークURLにデータを埋め込む</h3>
-          <p id="bm-bk-desc" class="m-sub">現在のデータをURL末尾 (#bk=...) に反映します。その状態でブラウザのブックマークに登録すると、キャッシュ消去の影響を受けません。</p>
+          <p id="bm-bk-desc" class="m-sub">現在のデータをURL末尾 (#bk=...) に反映してブックマーク保存することもできます。</p>
           <button id="btn-make-bookmark-url" class="m-btn-tonal" type="button">ブックマーク用URLをアドレスバーに反映</button>
         </div>
 
@@ -130,6 +125,7 @@
   </div>
 
   <div id="toast-box" class="m-toast" hidden></div>
-  <script type="module" src="app.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js" crossorigin="anonymous"></script>
+  <script type="module" src="app.js?v=2.0.0"></script>
 </body>
 </html>
