@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#ffffff" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="YF Catalog" />
+  <title>YeastFactory Catalog</title>
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="icon.svg" />
+  <link rel="apple-touch-icon" href="icon.svg" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="m-topbar">
+    <div class="m-brand">
+      <div class="m-logo" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M10 2v6l-4.8 8.4A2 2 0 0 0 6.9 19.5h10.2a2 2 0 0 0 1.7-3.1L14 8V2"/>
+          <path d="M8.5 2h7"/><path d="M7 14h10"/>
+        </svg>
+      </div>
+      <span class="m-title">YeastFactory</span>
+    </div>
+    <div class="m-top-actions">
+      <button id="btn-scan-open" class="m-btn-primary" type="button">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3z"/><path d="M20 14v7h-6"/></svg>
+        <span data-i18n="scan">QR読込</span>
+      </button>
+      <button id="btn-storage-open" class="m-btn-icon" type="button" aria-label="Storage & Backup">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+      </button>
+      <button id="btn-lang" class="m-btn-outlined m-btn-compact" type="button">EN</button>
+    </div>
+  </header>
+
+  <!-- Horizontal User Tabs -->
+  <nav id="user-tabs-bar" class="m-user-tabs" aria-label="Users"></nav>
+
+  <!-- Search & Level Filter Bar -->
+  <section class="m-search-section">
+    <div class="m-search-box">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      <input id="inp-search" type="search" autocomplete="off" placeholder="ID (pAM001)・遺伝子名・プライマーIDで検索" />
+      <button id="btn-clear-search" class="m-clear-btn" type="button" hidden aria-label="Clear">×</button>
+    </div>
+    <div id="level-chips-bar" class="m-chips-row"></div>
+  </section>
+
+  <!-- Post-Import Backup Prompt Banner -->
+  <div id="backup-nudge" class="m-nudge" hidden>
+    <span id="backup-nudge-text">カタログを更新しました。キャッシュ消去対策として端末ファイルにも保存できます。</span>
+    <div class="m-nudge-actions">
+      <button id="btn-nudge-save" class="m-btn-tonal m-btn-compact" type="button">ファイルに保存</button>
+      <button id="btn-nudge-dismiss" class="m-btn-text m-btn-compact" type="button">閉じる</button>
+    </div>
+  </div>
+
+  <!-- Main Catalog Cards List -->
+  <main id="catalog-list" class="m-main"></main>
+
+  <!-- QR / File Import Sheet -->
+  <div id="modal-scan" class="m-backdrop" hidden>
+    <div class="m-sheet">
+      <div class="m-sheet-head">
+        <h2 id="scan-modal-title">カタログの読み込み</h2>
+        <button id="btn-scan-close" class="m-close-btn" type="button">×</button>
+      </div>
+      <div class="m-sheet-body">
+        <p id="scan-help-text" class="m-sub">PC画面の「スマホ同期 (QR)」を読み取るか、カタログ (.json) ファイルを選択してください。</p>
+        <div id="scan-progress-box" class="m-alert info" hidden></div>
+
+        <div id="camera-box" class="m-camera-stage" hidden>
+          <video id="qr-video" playsinline muted></video>
+        </div>
+
+        <div class="m-stack-actions">
+          <button id="btn-start-camera" class="m-btn-primary m-btn-full" type="button">カメラでQRをスキャン</button>
+          <label class="m-btn-tonal m-btn-full m-file-label">
+            <span>ファイル (.json) から読み込む</span>
+            <input id="inp-import-json" type="file" accept=".json,application/json" hidden />
+          </label>
+        </div>
+
+        <details class="m-manual-box">
+          <summary id="manual-paste-summary">QR文字列・URLを直接貼り付ける場合</summary>
+          <textarea id="inp-paste-frame" rows="3" placeholder="YF1:1/1:... または https://.../#yf=..."></textarea>
+          <button id="btn-apply-paste" class="m-btn-outlined m-btn-full" type="button" style="margin-top:8px;">テキストから取り込む</button>
+        </details>
+      </div>
+    </div>
+  </div>
+
+  <!-- Storage, File Backup & Tab Management Sheet -->
+  <div id="modal-storage" class="m-backdrop" hidden>
+    <div class="m-sheet">
+      <div class="m-sheet-head">
+        <h2 id="storage-modal-title">データ保存・バックアップ</h2>
+        <button id="btn-storage-close" class="m-close-btn" type="button">×</button>
+      </div>
+      <div class="m-sheet-body">
+        <div id="persist-status-box" class="m-alert info"></div>
+
+        <div class="m-card-inner">
+          <h3 id="file-bk-title">1. スマホの「ファイル」アプリへ実ファイル保存（推奨）</h3>
+          <p id="file-bk-desc" class="m-sub">全ユーザーのカタログと保管メモを1つの .json ファイルとして端末に保存します。ブラウザのキャッシュを全消去してもこのファイルから即復元できます。</p>
+          <div class="m-row-actions">
+            <button id="btn-export-backup" class="m-btn-primary" type="button">ファイルに保存 (.json)</button>
+            <label class="m-btn-outlined m-file-label">
+              <span id="lbl-restore-file">ファイルから復元</span>
+              <input id="inp-restore-json" type="file" accept=".json,application/json" hidden />
+            </label>
+          </div>
+        </div>
+
+        <div class="m-card-inner">
+          <h3 id="bm-bk-title">2. ブックマークURLにデータを埋め込む</h3>
+          <p id="bm-bk-desc" class="m-sub">現在のデータをURL末尾 (#bk=...) に反映します。その状態でブラウザのブックマークに登録すると、キャッシュ消去の影響を受けません。</p>
+          <button id="btn-make-bookmark-url" class="m-btn-tonal" type="button">ブックマーク用URLをアドレスバーに反映</button>
+        </div>
+
+        <div class="m-card-inner">
+          <h3 id="tabs-mgr-title">3. 保存済みユーザータブの管理</h3>
+          <div id="saved-users-list" class="m-users-manage-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-box" class="m-toast" hidden></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
